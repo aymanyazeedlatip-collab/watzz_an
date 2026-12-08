@@ -7,8 +7,10 @@ GenerateContent REST API.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import random
 from typing import Any
 
 import httpx
@@ -215,6 +217,16 @@ LEGACY_MODEL_REPLACEMENTS = {
 DEFAULT_FALLBACK_MODELS = ("gemini-3.1-flash-lite",)
 
 
+class _LocalProviderExhausted(Exception):
+    """All usable provider candidates failed temporarily."""
+
+
+class _TemporaryGeminiError(Exception):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"Provider status {status}")
+
+
 class _GeminiModelUnavailable(Exception):
     """Internal signal used to try the next configured Gemini model."""
 
@@ -286,15 +298,9 @@ async def _post_to_gemini_model(
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(url, headers=headers, json=payload)
     except httpx.TimeoutException as exc:
-        raise ServiceTimeoutError(
-            "The Gemini assistant took too long to respond.",
-            details="Check the internet connection and try again.",
-        ) from exc
+        raise _TemporaryGeminiError(504) from exc
     except httpx.HTTPError as exc:
-        raise ExternalServiceError(
-            "The Gemini assistant could not be reached.",
-            details=str(exc),
-        ) from exc
+        raise _TemporaryGeminiError(503) from exc
     except (TypeError, ValueError) as exc:
         # httpx serializes the payload before sending it. A non-JSON value
         # should become a handled WATTZAN error rather than a generic HTTP 500.
@@ -305,6 +311,8 @@ async def _post_to_gemini_model(
 
     if response.status_code >= 400:
         details = _provider_error_details(response)
+        if response.status_code in {408, 429, 500, 502, 503, 504}:
+            raise _TemporaryGeminiError(response.status_code)
         if _is_model_unavailable_error(response.status_code, details):
             raise _GeminiModelUnavailable(model, details)
         if response.status_code in {401, 403}:
@@ -313,7 +321,8 @@ async def _post_to_gemini_model(
             message = "The Gemini free-tier rate limit has been reached."
         else:
             message = "Gemini could not generate a response."
-        raise ExternalServiceError(message, details=details)
+        logger.warning("Gemini request failed: model=%s status=%s", model, response.status_code)
+        raise ExternalServiceError(message, details="Check the server's assistant configuration or try again later.")
 
     try:
         return response.json()
@@ -327,29 +336,86 @@ async def _post_to_gemini_model(
 async def _post_to_gemini(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], str]:
-    unavailable: list[str] = []
-    for model in model_candidates():
-        try:
-            provider_payload = await _post_to_gemini_model(payload, model=model)
-            return provider_payload, model
-        except _GeminiModelUnavailable as exc:
-            unavailable.append(f"{exc.model}: {exc.details}")
-            logger.warning(
-                "Gemini model unavailable; trying fallback. model=%s details=%s",
-                exc.model,
-                exc.details,
-            )
+    # Bound the entire failover operation, not just each HTTP request.
+    async def attempt_models():
+        candidates = model_candidates()
+        transient = False
+        for model in candidates:
+            for attempt in range(2):
+                try:
+                    provider_payload = await _post_to_gemini_model(payload, model=model)
+                    return provider_payload, model
+                except _GeminiModelUnavailable:
+                    logger.warning("Gemini model unavailable: %s", model)
+                    break
+                except _TemporaryGeminiError as exc:
+                    transient = True
+                    logger.warning("Gemini transient failure: model=%s status=%s", model, exc.status)
+                    # Never retry the same model immediately on quota exhaustion.
+                    if exc.status == 429 or attempt == 1:
+                        break
+                    # Reserve retries for overload/server errors, and prefer the next
+                    # model if this was a slow request.
+                    if exc.status in {408, 504}:
+                        break
+                    await asyncio.sleep(0.5 + random.random() * 0.5)
+        raise _LocalProviderExhausted()
 
-    raise ExternalServiceError(
-        "No configured Gemini text model is currently available.",
-        details=(
-            "WATTZAN tried: "
-            + ", ".join(model_candidates())
-            + ". Provider details: "
-            + " | ".join(unavailable)[:1200]
-        ),
-    )
+    try:
+        return await asyncio.wait_for(attempt_models(), timeout=25)
+    except asyncio.TimeoutError as exc:
+        raise _LocalProviderExhausted() from exc
 
+
+def _local_reply(message: str, context: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic, limited answers based only on server-read saved records."""
+    snapshot = context.get("server_verified_snapshot") or {}
+    records = snapshot.get("recent_saved_forecasts") or []
+    question = " ".join(message.lower().strip().rstrip("?.!").split())
+    lines = ["The AI service is temporarily unavailable. This is a local WATTZAN dashboard response, not an AI-generated answer."]
+    supported = {
+        "summarize the latest saved forecast and explain what it means": "forecast",
+        "latest forecast": "forecast",
+        "demand level": "demand",
+        "model comparison": "models",
+    }
+    mode = supported.get(question)
+    if mode is None:
+        lines.append("I cannot answer this specific question without the AI service. You can use Latest forecast, Demand level, or Model comparison for a limited summary of the latest saved record.")
+    elif not records:
+        lines.append("No recent saved forecast is available. Run and save a forecast first, or check the forecast history.")
+    else:
+        r = records[0]
+        def number(key):
+            value = r.get(key)
+            if isinstance(value, bool) or value is None:
+                return None
+            try:
+                value = float(value)
+                return value if math.isfinite(value) else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+        lines.append("Latest saved record: " + str(r.get("municipality") or "Unknown municipality") + " | Forecast date: " + str(r.get("forecast_date") or "Unavailable") + " | Type: " + str(r.get("forecast_type") or "Unavailable"))
+        fields = {
+            "forecast": [("selected_prediction_kwh", "Selected forecast", "kWh"), ("estimated_peak_demand_kw", "Estimated peak demand", "kW")],
+            "demand": [("estimated_peak_demand_kw", "Estimated peak demand", "kW"), ("available_capacity_kw", "Available capacity", "kW"), ("capacity_utilization_pct", "Capacity utilization", "%")],
+            "models": [("mlr_prediction_kwh", "MLR", "kWh"), ("sarima_prediction_kwh", "SARIMA", "kWh"), ("hybrid_prediction_kwh", "Hybrid", "kWh")],
+        }
+        for key, label, unit in fields[mode]:
+            value = number(key)
+            lines.append(f"- {label}: {value:,.2f} {unit}" if value is not None else f"- {label}: unavailable")
+        if mode in {"forecast", "demand"}:
+            lines.append("Demand classification: " + str(r.get("demand_level") or "Unavailable"))
+            lines.append("These are forecast outputs, not live grid measurements. Energy (kWh) and peak power (kW) are different quantities.")
+            if number("available_capacity_kw") is None:
+                lines.append("A capacity shortage cannot be established without available capacity.")
+        if mode == "models":
+            lines.append("These are model predictions for one saved record, not accuracy metrics. The values alone do not establish which model is most accurate.")
+    return {
+        "reply": "\n\n".join(lines), "model": "local-dashboard", "provider": "WATTZAN local fallback",
+        "context_used": bool(records and mode), "usage": None, "finish_reason": "LOCAL_FALLBACK",
+        "retried_for_length": False, "data_notice": "Limited deterministic summary of server-read saved forecasts.",
+    }
 
 
 async def generate_reply(
@@ -361,10 +427,7 @@ async def generate_reply(
 ) -> dict[str, Any]:
     refresh_gemini_settings()
     if not settings.gemini_configured:
-        raise ModelUnavailableError(
-            "The WATTZAN assistant is not configured yet.",
-            details="Add GEMINI_API_KEY to backend/.env, then restart the server.",
-        )
+        return _local_reply(message, context)
 
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
@@ -384,7 +447,10 @@ async def generate_reply(
         },
     }
 
-    provider_payload, model_used = await _post_to_gemini(payload)
+    try:
+        provider_payload, model_used = await _post_to_gemini(payload)
+    except _LocalProviderExhausted:
+        return _local_reply(message, context)
     reply, finish_reason = _extract_text(provider_payload)
     retried_for_length = False
 
@@ -406,7 +472,10 @@ async def generate_reply(
             "Gemini response hit MAX_TOKENS; retrying with output_tokens=%s.",
             retry_payload["generationConfig"]["maxOutputTokens"],
         )
-        provider_payload, model_used = await _post_to_gemini(retry_payload)
+        try:
+            provider_payload, model_used = await _post_to_gemini(retry_payload)
+        except _LocalProviderExhausted:
+            return _local_reply(message, context)
         reply, finish_reason = _extract_text(provider_payload)
 
     if finish_reason == "MAX_TOKENS":
